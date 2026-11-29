@@ -109,8 +109,8 @@ Each live market, limit/FOK, or cancel-all command waits
 `api.orderActionDelaySeconds` (default 0 seconds) inside the shared API operation
 lock before reading current ticket/account data and taking action. The configurable
 delay is retained, but new scripts/accounts do not add a pre-action wait.
-Preview commands skip this delay. Synthetic FOK retains its separate two-second
-wait between submission and cancellation.
+Preview commands skip this delay. Synthetic FOK retains its separate one-second
+interval from the first verified broker ticket to cancellation. Recovery uses the saved deadline.
 
 Orders and cancellations can wake order monitoring. Positions and cash are queried
 for reporting exclusively on the holdings timer.
@@ -211,7 +211,7 @@ changes it. The journal retains the original command intent and stores the
 effective request separately, so existing commands remain deduplicated.
 
 FOK preserves the existing **limit-then-cancel** behavior: after acknowledgment,
-wait `api.fokWaitSeconds` (default 2 seconds), check the order, and cancel any
+target `api.fokWaitSeconds` (default 1 second) from the first verified broker ID, then cancel any
 remaining open quantity. This is not an exchange-native atomic FOK; partial fills
 can occur. A fully filled order needs no cancel. Cancel-all uses the app's order
 list route with pagination and exact account/order IDs. Cancellation must reach

@@ -59,7 +59,7 @@ DEFAULTS: dict[str, Any] = {
         "maxOrderPages": 100,
         "orderActionDelaySeconds": 0,
         "postOrderPublishDelaySeconds": 0,
-        "fokWaitSeconds": 2,
+        "fokWaitSeconds": 1,
         "positionCost": "diluted",
         "orderTimezone": "America/New_York",
         "extendedHoursMarketOrders": True,

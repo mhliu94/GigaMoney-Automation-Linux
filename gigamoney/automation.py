@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ class OrderResult:
     filled_quantity: str
     canceled: bool
     submission_success: bool
+    broker_order_id: str | None = None
 
 
 class Automation:
@@ -301,6 +303,13 @@ class Automation:
         reported = execution is not None and done is not None
         canceled = status in {"Canceled", "Cancelled"}
         kind = "Canceled" if canceled else "Confirmed" if confirmed else "ExecutionReported" if reported else None
+        # Only an explicitly labelled broker order number binds a UI action
+        # to a ticket. A symbol, quantity or Cancel button alone is ambiguous.
+        identifiers = set()
+        for node in xml.iter():
+            match = re.fullmatch(r"Order (?:ID|No\.?|Number)\s*[:：]\s*([0-9]+)", node_text(node).strip(), re.I)
+            if match:
+                identifiers.add(match.group(1))
         return OrderResult(
             kind,
             status,
@@ -309,6 +318,7 @@ class Automation:
             node_text(done) if done is not None else "",
             canceled,
             not canceled and (confirmed or reported),
+            identifiers.pop() if len(identifiers) == 1 else None,
         )
 
     def wait_order_result(self) -> OrderResult | None:

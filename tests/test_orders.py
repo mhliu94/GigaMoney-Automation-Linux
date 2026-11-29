@@ -46,7 +46,7 @@ class OrderRetryTests(unittest.TestCase):
             "Canceled" if canceled else "Confirmed",
             "Canceled" if canceled else "Submitted",
             parse_xml('<node bounds="[400,700][600,800]" />'),
-            "", "0", canceled, not canceled,
+            "", "0", canceled, not canceled, "12345",
         )
 
     def automation(self):
@@ -59,7 +59,7 @@ class OrderRetryTests(unittest.TestCase):
         automation.open_ticket = Mock(return_value=automation.ticket_nodes(parse_xml(TICKET_XML)))
         automation.wait_order_result = Mock(return_value=self.result())
         automation.handle_trade_password = Mock(return_value=False)
-        automation.order_result = Mock(return_value=self.result(canceled=True))
+        automation.order_result = Mock(side_effect=[self.result(), self.result(canceled=True)])
         return automation
 
     @staticmethod
@@ -126,7 +126,7 @@ class OrderRetryTests(unittest.TestCase):
             self.assertTrue(finished[0]["submission_confirmed"])
 
     def test_unconfirmed_order_checks_ads_only_on_second_attempt(self):
-        for kind, expected_checks in (("market", 2), ("limit", 2), ("fok", 4)):
+        for kind, expected_checks in (("market", 2), ("limit", 2)):
             with self.subTest(kind=kind):
                 automation = self.automation()
                 automation.wait_order_result.side_effect = [None, self.result()]
@@ -143,6 +143,23 @@ class OrderRetryTests(unittest.TestCase):
                 self.assertEqual(checked_attempts, [1] * expected_checks)
                 automation.adb.restart.assert_called_once_with()
                 self.assertEqual(automation.wait_order_result.call_count, 2)
+
+    def test_uncertain_ui_ioc_never_resubmits_or_cancels_a_different_ticket(self):
+        automation = self.automation()
+        automation.wait_order_result.return_value = None
+        with self.assertRaisesRegex(UiError, "no verified ticket"):
+            self.run_order(automation, "fok")
+        self.assertEqual(automation.wait_order_result.call_count, 1)
+        automation.adb.restart.assert_not_called()
+
+    def test_ui_ioc_requires_matching_ticket_after_the_hold(self):
+        automation = self.automation()
+        changed = self.result()
+        changed.broker_order_id = "other"
+        automation.order_result.side_effect = [changed]
+        with self.assertRaisesRegex(UiError, "no longer visible"):
+            self.run_order(automation, "fok")
+        automation.handle_trade_password.assert_not_called()
 
     def test_ui_setup_failure_reaches_retry_before_any_submission(self):
         for kind in ("market", "limit", "fok"):
@@ -197,6 +214,7 @@ class OrderRetryTests(unittest.TestCase):
 
     def test_fok_cancel_failure_does_not_resubmit_confirmed_order(self):
         automation = self.automation()
+        automation.order_result.side_effect = None
         automation.order_result.return_value = self.result()
         with (patch("gigamoney.automation.classify_png") as classify,
               self.assertLogs("gigamoney", level="ERROR") as logs):

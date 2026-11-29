@@ -92,27 +92,41 @@ class OrderAutomation(Automation):
     def _kill_remainder(
         self, result: OrderResult, requested: str, *, check_ads: bool = True,
     ) -> OrderResult:
+        known_at = time.monotonic()
+        identifier = result.broker_order_id
         dismissed = self.dismiss_ad_if_present() if check_ads else 0
         if dismissed:
             time.sleep(0.3)
             result = self.order_result()
             if not result.submission_success:
                 raise UiError("Order result disappeared after ad dismissal before FOK cancel.")
+            if identifier is None and result.broker_order_id:
+                identifier, known_at = result.broker_order_id, time.monotonic()
         filled = self._decimal(result.filled_quantity)
         expected = self._decimal(requested)
         if filled is not None and expected is not None and filled >= expected:
             LOG.info("Fill-or-kill order was fully filled; no cancel is needed.")
             return result
-        if result.cancel_node is None:
-            LOG.info("No Cancel action is available; treating the result as terminal.")
+        if not identifier or result.broker_order_id != identifier:
+            raise UiError("IOC requires an exact broker order number; reconcile the submitted ticket.")
+        remaining = known_at + float(self.settings.get("api.fokWaitSeconds", 1)) - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        result = self.order_result()
+        if result.broker_order_id != identifier:
+            raise UiError("The exact IOC ticket is no longer visible; reconcile before canceling.")
+        filled = self._decimal(result.filled_quantity)
+        if result.canceled or (filled is not None and expected is not None and filled >= expected):
             return result
+        if result.cancel_node is None:
+            raise UiError("The exact IOC ticket has no available Cancel action; reconcile its status.")
         self.tap_node(result.cancel_node)
         time.sleep(1)
         self.confirm_cancel(check_ads=check_ads)
         if not self.handle_trade_password():
             time.sleep(3)
         killed = self.order_result()
-        if not killed.canceled:
+        if killed.broker_order_id != identifier or not killed.canceled:
             raise UiError(
                 f"FOK cancel was not confirmed; current status is {killed.status or '<none>'}."
             )
@@ -253,7 +267,10 @@ class OrderAutomation(Automation):
                     "status": result.status,
                     "filledPrice": result.filled_price,
                     "filledQty": result.filled_quantity,
+                    "orderId": result.broker_order_id,
                 }
+            if kill:
+                raise UiError("IOC submission has no verified ticket; reconcile before another submission.")
             if attempt < attempts:
                 workflow_retry("Order submission was not confirmed")
             workflow_step("restart")
