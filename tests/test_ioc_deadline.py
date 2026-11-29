@@ -69,3 +69,36 @@ def test_late_verified_id_starts_once_and_survives_reopen(tmp_path, monkeypatch)
     restored.pop("ioc_cancel_due_at")
     journal.path("c").write_text(json.dumps({**restored, "updated_at":135.}))
     assert journal.read("c")["ioc_cancel_due_at"] == 136.
+
+
+def test_independent_poll_learns_exact_id_before_submit_reply(monkeypatch):
+    from gigamoney.api_trading import ApiTrading
+    harness = fixtures.TradingTests()
+    harness.setUp()
+    try:
+        api = harness.api
+        reader = ApiTrading(harness.settings, client=harness.broker)
+        clock = [1000.]
+        monkeypatch.setattr(time, "time", lambda:clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda:clock[0])
+        writes = []
+        api.sleeper = lambda s:clock.__setitem__(0,clock[0]+s)
+        original = harness.broker.write
+        def write(operation,body,*,before_send):
+            if operation == "submit":
+                response = original(operation,body,before_send=before_send)
+                row = dict(harness.broker.orders[response["order_id_str"]],client_request_id=body["client_request_id"])
+                clock[0] = 1002.
+                reader._observe_unnumbered_iocs(list(reader.journal.records()), [row], {})
+                clock[0] = 1004.
+                return response
+            result = original(operation,body,before_send=before_send)
+            writes.append(clock[0])
+            return result
+        monkeypatch.setattr(harness.broker,"write",write)
+        api.limit_order("BIYA","2.28","2","Buy",kill=True)
+        stored = api.journal.read("test-command")
+        assert (stored["ticket_known_at"],stored["ioc_cancel_due_at"]) == (1002.,1003.)
+        assert writes == [1004.]
+    finally:
+        harness.doCleanups()

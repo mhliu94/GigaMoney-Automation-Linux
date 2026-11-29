@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import time
 import uuid
@@ -106,8 +108,39 @@ class OrderJournal:
             raise OrderUncertain("Order journal is unreadable; inspect it before trading.") from None
 
     def _stamp_ioc(self, record, known_at):
+        evidence = self.observed_ioc(record["command_id"])
+        if evidence is not None:
+            if evidence[0] != record["order_id"]:
+                raise OrderUncertain("Submission and observation identify different IOC tickets", submitted=True)
+            known_at = min(known_at, evidence[1])
         record["ticket_known_at"] = known_at
         record["ioc_cancel_due_at"] = known_at + self.ioc_wait_seconds
+
+    def observed_ioc(self, command_id):
+        path = self.directory.parent / "ioc-observations.sqlite3"
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path, timeout=5)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tickets'").fetchone():
+                return None
+            row = db.execute("SELECT ticket,known_at,conflict FROM tickets WHERE account=? AND command=?",
+                             (self.account, command_id)).fetchone()
+            if row and row[2]:
+                raise OrderUncertain("Multiple broker tickets claim the same IOC request", submitted=True)
+            return row[:2] if row else None
+
+    def note_ioc(self, command_id, ticket, known_at):
+        path = self.directory.parent / "ioc-observations.sqlite3"
+        previous = self.observed_ioc(command_id)
+        if previous and previous[0] == ticket:
+            return
+        with closing(sqlite3.connect(path, timeout=5)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS tickets(account TEXT,command TEXT,ticket TEXT,
+                known_at REAL,conflict INTEGER DEFAULT 0,PRIMARY KEY(account,command))""")
+            db.execute("""INSERT INTO tickets(account,command,ticket,known_at) VALUES(?,?,?,?)
+                ON CONFLICT(account,command) DO UPDATE SET conflict=1 WHERE ticket!=excluded.ticket""",
+                (self.account,command_id,ticket,known_at))
+        (self.directory.parent / "ioc-recovery.wake").touch()
 
     def ioc_remaining(self, record):
         due = record.get("ioc_cancel_due_at")
@@ -285,6 +318,34 @@ class ApiTrading:
         except (ValueError, TypeError, KeyError):
             LOG.error("Order result snapshot mapping failed; reporting will retry from known open orders.")
 
+    @staticmethod
+    def _matches_request(row, expected):
+        return (row.get("counter_id") == expected["counter_id"] and str(row.get("action")) == expected["action"]
+                and decimal(row.get("quantity")) == decimal(expected["quantity"]) and row.get("order_type") == expected["order_type"]
+                and (expected["order_type"] != "LO" or decimal(row.get("price")) == decimal(expected["price"])))
+
+    def _observe_unnumbered_iocs(self, records, rows, commands):
+        pending = [r for r in records if r.get("sent_at") and r.get("intent", {}).get("kill")
+                   and not r.get("order_id") and r.get("phase") in {"dispatched","ambiguous"}]
+        for record in pending:
+            request = record["request"]
+            reference = request.get("client_request_id")
+            if not reference or sum((r.get("request") or {}).get("client_request_id") == reference for r in records) != 1:
+                continue
+            matches = [r for r in rows if r.get("client_request_id") == reference]
+            if len(matches) != 1:
+                continue
+            try:
+                if not self._matches_request(matches[0], request):
+                    continue
+                ticket = order_id(matches[0])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if ticket in commands and commands[ticket] != record["command_id"]:
+                continue
+            self.journal.note_ioc(record["command_id"], ticket, time.time())
+            commands[ticket] = record["command_id"]
+
     def _order_snapshots(self, observed):
         from .order_polling import OrderPollingState
         from .order_status import order_snapshot
@@ -314,6 +375,7 @@ class ApiTrading:
             rows, errors = [], 1
             LOG.error("Today's open orders query failed error_type=%s; will retry on next holdings refresh.",
                       type(error).__name__)
+        self._observe_unnumbered_iocs(records, rows, commands)
         for row in rows:
             identifier = order_id(row)
             if tracking.terminal(identifier):
@@ -577,6 +639,11 @@ class ApiTrading:
 
     def _reconcile(self, record, key):
         workflow_step("reconcile_submission")
+        if not record.get("order_id") and record.get("intent", {}).get("kill"):
+            observed = self.journal.observed_ioc(key)
+            if observed:
+                record.update(order_id=observed[0], phase="accepted")
+                self.journal.save(key, record)
         if not record.get("order_id"):
             matches = [row for row in self._orders()
                        if row.get("client_request_id") == record["request"]["client_request_id"]]
@@ -588,14 +655,19 @@ class ApiTrading:
                 raise OrderUncertain("Submission outcome is unknown; it was not resubmitted. Inspect the order journal and broker orders.")
         row = self._detail(record["order_id"])
         expected = record["request"]
-        if (row.get("counter_id") != expected["counter_id"] or str(row.get("action")) != expected["action"]
-                or decimal(row.get("quantity")) != decimal(expected["quantity"])
-                or row.get("order_type") != expected["order_type"]
-                or (expected["order_type"] == "LO" and decimal(row.get("price")) != decimal(expected["price"]))):
+        if not self._matches_request(row, expected):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
         return row
 
     def _wait_ioc_deadline(self, record):
+        if record.get("ioc_cancel_due_at") is not None:
+            observed = self.journal.observed_ioc(record["command_id"])
+            if observed and observed[0] != record["order_id"]:
+                raise OrderUncertain("Conflicting exact tickets before IOC cancellation", submitted=True)
+            if observed and observed[1] < record["ticket_known_at"]:
+                interval = record["ioc_cancel_due_at"] - record["ticket_known_at"]
+                record.update(ticket_known_at=observed[1], ioc_cancel_due_at=observed[1] + interval)
+                self.journal.save(record["command_id"], record)
         remaining = self.journal.ioc_remaining(record)
         if remaining > 0:
             self.sleeper(remaining)

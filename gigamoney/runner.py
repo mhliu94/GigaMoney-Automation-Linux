@@ -461,7 +461,11 @@ class TradingRunner:
                 if self.order_monitor is not None:
                     self.order_monitor.start()
             self.holdings_timer.start(wait_initial=True)
+            ioc_wake = self.settings.work_dir / "api" / "ioc-recovery.wake"
             while self.running and not self.stop_path.exists():
+                if self.backend == "api" and ioc_wake.exists():
+                    ioc_wake.unlink(missing_ok=True)
+                    self._needs_recovery = True
                 if self._needs_recovery:
                     try:
                         self._operation("recover", {})
