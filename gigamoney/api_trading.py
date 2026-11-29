@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import hashlib
 import json
@@ -14,7 +15,7 @@ import time
 import uuid
 
 from .api import ApiClient, ApiError, SessionError, TransportError, save_session
-from .diagnostics import command_context, error_detail, logged_workflow, workflow_attempt, workflow_retry, workflow_step
+from .diagnostics import read_context, command_context, error_detail, logged_workflow, workflow_attempt, workflow_retry, workflow_step
 from .lock import EmulatorLock
 from .orders import OrderAutomation
 
@@ -420,7 +421,9 @@ class ApiTrading:
 
     @logged_workflow
     def query(self, *, include_orders=True) -> dict:
-        with self._lock():
+        guard = self._lock() if include_orders else EmulatorLock(self.directory / "holdings-read.lock",
+            float(self.settings.get("automation.lockTimeoutSeconds", 300)))
+        with guard:
             workflow_attempt(1)
             workflow_step("read_positions")
             context = self.client.account_context()
@@ -528,9 +531,13 @@ class ApiTrading:
             return [record["rejection_snapshot"] for record in self.journal.records()
                     if record.get("rejection_snapshot")]
 
-    def _guard_sell(self, counter, quantity):
-        context = self.client.account_context()
-        data = self._read("positions", {"account_channel": context["account_channel"]})
+    def _guard_sell(self, counter, quantity, observations=None):
+        if observations is None:
+            context = self.client.account_context()
+            data = self._read("positions", {"account_channel": context["account_channel"]})
+            orders = self._orders()
+        else:
+            context,data,orders = observations
         if str(data.get("account_channel", "")) != context["account_channel"]:
             raise ValueError("Sell availability belongs to a different account.")
         rows = self._positions(data)
@@ -541,7 +548,7 @@ class ApiTrading:
         owned = decimal(row["quantity"], "owned quantity")
         available = decimal(row["available_quantity"], "available quantity")
         pending = Decimal(0)
-        for order in self._orders():
+        for order in orders:
             if order.get("status") not in ACTIVE | TERMINAL:
                 raise ValueError("Unknown order status prevents a reliable sell availability check.")
             if order.get("counter_id") == counter and int(order["action"]) == 2 and order["status"] in ACTIVE:
@@ -580,7 +587,16 @@ class ApiTrading:
 
     def _prepare(self, symbol, quantity, side, price):
         counter = "ST/US/" + symbol
-        info = self._read("order_info", {"counter_id": counter})
+        observations = None
+        if side == "Sell":
+            context = self.client.account_context()
+            with ThreadPoolExecutor(max_workers=2,thread_name_prefix="giga-preflight") as reads:
+                positions = reads.submit(read_context().run,self._read,"positions",{"account_channel":context["account_channel"]})
+                working = reads.submit(read_context().run,self._orders)
+                info = self._read("order_info", {"counter_id": counter})
+                observations = context,positions.result(),working.result()
+        else:
+            info = self._read("order_info", {"counter_id": counter})
         if info.get("counter_id") != counter:
             raise ValueError("Order information returned a different security.")
         channel = info["channel_infos"]
@@ -591,7 +607,7 @@ class ApiTrading:
         if lot <= 0 or decimal(quantity) % lot:
             raise ValueError("Quantity is not a multiple of the supported lot size.")
         if side == "Sell":
-            self._guard_sell(counter, quantity)
+            self._guard_sell(counter, quantity, observations)
         pricing = {"requestedOrderType": "LO" if price is not None else "MO"}
         extended_market = False
         if price is None:

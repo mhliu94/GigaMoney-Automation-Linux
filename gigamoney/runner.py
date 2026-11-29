@@ -213,7 +213,7 @@ class TradingRunner:
                     self._publish_orders(producer, result.get("orders", []))
                 except Exception as error:
                     LOG.error("Order status refresh failed error_type=%s", type(error).__name__)
-            self.holdings.checkpoint(token, holdings_snapshot(result, self.settings, self._trading_enabled()))
+            self.holdings.checkpoint(token, holdings_snapshot(result, self.settings, self._effective_trading_enabled()))
             if self.backend == "api" and self.running:
                 (self.settings.work_dir / "api/authentication.json").unlink(missing_ok=True)
             LOG.info("Published timer holdings checkpoint.")
@@ -244,6 +244,9 @@ class TradingRunner:
     def _signal(self, signum, frame) -> None:
         LOG.info("Signal %s received; stopping after the current operation.", signum)
         self.running = False
+
+    def _effective_trading_enabled(self):
+        return self._trading_enabled() and not self._needs_recovery
 
     def _trading_enabled(self) -> bool:
         try:
@@ -384,7 +387,12 @@ class TradingRunner:
             from .api import AuthenticationRequired
             try:
                 if self.backend == "api":
-                    self._operation("recover", {})
+                    from .api_trading import OrderUncertain
+                    try:
+                        self._operation("recover", {})
+                    except OrderUncertain:
+                        self._needs_recovery = True
+                        LOG.warning("Account awaiting exact order reconciliation at startup")
                     if self.api_executor is not None:
                         self.api_executor.price_books.start()
                 self._run_kafka()

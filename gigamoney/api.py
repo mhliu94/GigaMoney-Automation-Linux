@@ -460,20 +460,28 @@ class ApiClient:
                 query.update({str(k): str(v) for k, v in params.items()})
                 path = parts.path + ("?" + urlencode(sorted(query.items())) if query else "")
             self.ensure_session(state)
-            result = self._send(state, "GET", path)
-            # Authentication rejection gets one recovery attempt. Network failures
-            # and other errors are surfaced immediately, without replay loops.
-            if result.http_status == 401:
-                self._refresh(state, "main")
-                self._refresh(state, "trade")
-                result = self._send(state, "GET", path)
-            elif result.http_status == 402 and result.api_code == 402001:
-                # This observed response revokes trade authorization before JWT
-                # expiry. Reauthenticate now; only replay this read, never an order.
-                self._authenticate_trade(state)
-                result = self._send(state, "GET", path)
-            if result.http_status == 401 or (result.http_status == 402 and result.api_code == 402001):
-                raise AuthenticationRequired("Authentication recovery failed; verification in the app is required.")
-            if not result.ok:
-                raise ApiError(result)
-            return result
+        # Captured tokens and routing belong to this account-validated read.
+        # Release the interprocess rotation lock while the broker serves it.
+        result = self._send(state, "GET", path)
+        if result.http_status == 401 or (result.http_status == 402 and result.api_code == 402001):
+            result = self._retry_read_session(path, state, result)
+        if result.http_status == 401 or (result.http_status == 402 and result.api_code == 402001):
+            raise AuthenticationRequired("Authentication recovery failed; verification in the app is required.")
+        if not result.ok:
+            raise ApiError(result)
+        return result
+
+    def _retry_read_session(self, path, used, rejection):
+        with self._session() as current:
+            if rejection.http_status == 401:
+                if current["authorization"] == used["authorization"]:
+                    self._refresh(current, "main")
+                    self._refresh(current, "trade")
+                else:
+                    self.ensure_session(current)
+            elif current["trade_token"] == used["trade_token"]:
+                self._authenticate_trade(current)
+            else:
+                self.ensure_session(current)
+        # A single read retry can use credentials rotated by a concurrent caller.
+        return self._send(current, "GET", path)
