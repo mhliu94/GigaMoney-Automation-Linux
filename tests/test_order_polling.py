@@ -161,6 +161,15 @@ class OrderPollingTests(unittest.TestCase):
         self.restart().poll_order_status()
         self.assertEqual(self.detail_reads(), [])
 
+    def test_upgrade_does_not_reopen_legacy_journal_ids_without_broker_observations(self):
+        when = (datetime.now(timezone.utc) - timedelta(days=90)).timestamp()
+        with patch("gigamoney.api_trading.time.time", return_value=when):
+            for ticket, status in (("31", "WaitToNew"), ("32", "FilledStatus"), ("33", "RejectedStatus")):
+                self.api.journal.save(ticket, {"account": "TEST", "command_id": ticket, "order_id": ticket,
+                    "intent": {"kill": False}, "sent_at": when, "phase": "finished", "result": {"status": status}})
+        self.assertEqual(self.restart().poll_order_status()["orders"], [])
+        self.assertEqual(self.detail_reads(), [])
+
     def test_first_poll_after_midnight_recovers_acknowledged_ticket_without_receipt(self):
         now = datetime.now(timezone.utc)
         yesterday = now - timedelta(days=1)

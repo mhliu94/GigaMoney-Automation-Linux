@@ -36,13 +36,15 @@ class OrderPollingState:
         # A v1 worker may already have dropped yesterday's open IDs from a
         # nonempty cache. Restore them once on upgrade and at each rollover.
         if saved.get("version") != 2 or saved.get("date") != self.data["date"]:
-            # Acknowledgement may have preceded the first poll or Kafka send.
-            # Terminal receipts below retire any stale submission snapshots.
+            # Only a saved, nonterminal broker observation can seed a ticket
+            # before its first poll. Legacy journals can contain IDs alone.
             for record in records:
-                snapshot = record.get("order_snapshot") or {}
-                if (record.get("intent") and record.get("order_id") and record.get("sent_at")
-                        and snapshot.get("status") not in TERMINAL_STATUSES):
-                    self.track(record["order_id"], record["sent_at"])
+                snapshot = record.get("order_snapshot")
+                if (snapshot and record.get("intent") and record.get("sent_at")
+                        and snapshot.get("account_id") == self.account
+                        and snapshot.get("order_id") == record.get("order_id")
+                        and snapshot.get("status") and snapshot["status"] not in TERMINAL_STATUSES):
+                    self.track(snapshot["order_id"], snapshot["created_at"])
             self._restore_receipts(settings.work_dir / "api/order-status")
 
     def _restore_receipts(self, directory):
