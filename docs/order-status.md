@@ -14,9 +14,9 @@ A diagnostic read without explicit parameters still uses the captured template.
 Startup, periodic, and post-order/post-cancel runner refreshes
 publish new orders and changed statuses, cumulative fills, average fill prices,
 prices, quantities, or other mapped fields. Orders placed manually or by another
-client are discovered while open. Only orders originally created today in the
-configured trading timezone are tracked. `work/api/order-polling.json` persists
-discovered nonterminal IDs and their latest snapshots. If a tracked order is
+client are discovered while open on their creation day. Known orders remain
+tracked across midnight and restarts. `work/api/order-polling.json` persists
+nonterminal IDs and their latest snapshots. If a tracked order is
 absent from the open list, an exact-ID detail read confirms its status; absence
 alone never implies cancellation. Once a terminal status is confirmed, that ID
 is removed from polling, including across restarts. Delivery receipts seed this
@@ -50,9 +50,10 @@ delivery timeout as holdings. Each message has the compact JSON array key
 `[account_id,order_id]`, with string IDs and plain UTF-8 JSON values. Holdings
 continue on `account-details` with their existing payload and key.
 
-Only orders whose original creation date is today in `api.orderTimezone`
-(`America/New_York` by default) are published. Align this with the Order UI's
-timezone, including when using a non-default calendar date boundary.
+The discovery day uses `api.orderTimezone` (`America/New_York` by default).
+Updates to known tickets and retries of saved messages retain their original
+creation time and sequence history across days. The first poll after an
+upgrade restores open tickets from saved delivery receipts.
 
 ## Broker mapping
 

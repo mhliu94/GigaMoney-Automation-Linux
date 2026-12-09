@@ -349,24 +349,27 @@ class ApiTrading:
 
     def _order_snapshots(self, observed):
         from .order_polling import OrderPollingState
-        from .order_status import order_snapshot
+        from .order_status import TERMINAL_STATUSES, order_snapshot
 
-        tracking = OrderPollingState(self.settings)
         records = list(self.journal.records())
+        tracking = OrderPollingState(self.settings, records)
         commands = {record["order_id"]: record["command_id"] for record in records
                     if record.get("order_id") and record.get("intent")}
         for record in records:
             snapshot = record.get("order_snapshot")
-            if snapshot and not tracking.terminal(snapshot["order_id"]):
-                if snapshot["order_id"] not in tracking.data["snapshots"] or snapshot["status"] in {
-                        "FILLED", "CANCELED", "REJECTED", "EXPIRED"}:
-                    snapshot = dict(snapshot)
-                    if commands.get(snapshot["order_id"]):
-                        snapshot["command_id"] = commands[snapshot["order_id"]]
+            if snapshot:
+                identifier = snapshot["order_id"]
+                if tracking.terminal(identifier) or not tracking.accepts(
+                        identifier, snapshot["created_at"], recorded_at=record.get("updated_at")):
+                    continue
+                if identifier not in tracking.data["snapshots"] or snapshot["status"] in TERMINAL_STATUSES:
+                    if identifier in commands:
+                        snapshot = dict(snapshot, command_id=commands[identifier])
                     tracking.observe(snapshot)
             elif (record.get("order_id") and record.get("sent_at")
                   and record.get("result", {}).get("status") not in TERMINAL
-                  and record.get("broker_status") not in TERMINAL):
+                  and record.get("broker_status") not in TERMINAL
+                  and tracking.accepts(record["order_id"], record["sent_at"], recorded_at=record.get("updated_at"))):
                 tracking.track(record["order_id"], record["sent_at"])
         tracking.save()
         errors, seen = 0, set()
@@ -382,7 +385,7 @@ class ApiTrading:
             if tracking.terminal(identifier):
                 continue
             try:
-                if not tracking.is_today(row.get("submitted_at")):
+                if not tracking.accepts(identifier, row.get("submitted_at")):
                     continue
                 tracking.track(identifier, row["submitted_at"])
                 seen.add(identifier)
@@ -397,8 +400,8 @@ class ApiTrading:
         for identifier in sorted(set(tracking.data["pending"]) - seen):
             try:
                 row = self._detail(identifier)
-                if not tracking.is_today(row.get("submitted_at")):
-                    raise ValueError("Order detail is not from today's trading date.")
+                if not tracking.accepts(identifier, row.get("submitted_at")):
+                    raise ValueError("Order detail has a future creation date.")
                 tracking.observe(order_snapshot(row, self.settings, observed_at=observed,
                                                 command_id=commands.get(identifier)))
                 tracking.save()

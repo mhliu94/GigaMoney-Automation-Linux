@@ -184,6 +184,18 @@ class OrderStatusTests(unittest.TestCase):
             self.assertEqual(self.publish(dict(self.snapshot, created_at=created.isoformat())), 0)
         self.assertEqual(self.sent, [])
 
+    def test_pending_delivery_retries_after_midnight_with_its_original_sequence(self):
+        tomorrow = self.now + timedelta(days=1)
+        failed = Mock(side_effect=RuntimeError("Kafka timeout"))
+        with self.assertLogs("gigamoney", level="ERROR"), self.assertRaises(RuntimeError):
+            self.publisher.publish([self.snapshot], failed)
+        with patch("gigamoney.order_status.datetime", wraps=datetime) as clock:
+            clock.now.return_value = tomorrow
+            restarted = OrderStatusPublisher(self.settings)
+            self.assertEqual(restarted.publish([], self.deliver), 1)
+            self.assertEqual(restarted.publish([], self.deliver), 0)
+        self.assertEqual(self.sent, [failed.call_args.args[0]])
+
     def test_midnight_and_dst_day_boundaries(self):
         for now, current, old in (("2026-03-08T05:01:00+00:00", "2026-03-08T05:00:00+00:00", "2026-03-08T04:59:00+00:00"),
                                   ("2026-11-01T06:01:00+00:00", "2026-11-01T05:00:00+00:00", "2026-11-01T03:59:00+00:00")):

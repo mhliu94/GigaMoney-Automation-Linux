@@ -16,6 +16,7 @@ from .lock import EmulatorLock
 
 LOG = logging.getLogger("gigamoney")
 MAX_SEQUENCE = 2**53 - 1
+TERMINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
 STATUS = {
     **dict.fromkeys(("NotReported", "ReplacedNotReported", "ProtectedNotReported",
                      "VarietiesNotReported", "WaitToNew"), "PENDING_NEW"),
@@ -222,18 +223,27 @@ class OrderStatusPublisher:
                 try:
                     if snapshot["account_id"] != self.account:
                         raise ValueError("Order publication account mismatch.")
-                    if (timestamp(snapshot["created_at"]).astimezone(self.zone).date() != today
-                            and not (snapshot.get("status") == "REJECTED"
-                                     and str(snapshot.get("order_id", "")).startswith("local-rejection:"))):
+                    created = timestamp(snapshot["created_at"]).astimezone(self.zone).date()
+                    if created > today:
                         continue
                     identifier = snapshot["order_id"]
                     record = self._read(identifier)
+                    if (created < today and not snapshot.get("command_id")
+                            and not record["pending"] and not record["published"]
+                            and not (snapshot["status"] == "REJECTED" and identifier.startswith("local-rejection:"))):
+                        continue
                     if record["pending"] is not None:
                         self._deliver(record, deliver)
                         sent += 1
                     previous = record["published"]
-                    if previous is not None and previous["created_at"] != snapshot["created_at"]:
-                        raise ValueError("Order creation time changed for an existing order ID.")
+                    if previous:
+                        if previous["created_at"] != snapshot["created_at"]:
+                            raise ValueError("Order creation time changed for an existing order ID.")
+                        if (previous["status"] in TERMINAL_STATUSES and snapshot["status"] not in TERMINAL_STATUSES
+                                or snapshot["filled_quantity"] < previous["filled_quantity"]):
+                            continue
+                        if previous.get("command_id") and not snapshot.get("command_id"):
+                            snapshot = dict(snapshot, command_id=previous["command_id"])
                     changed = previous is None or state_fields(previous) != state_fields(snapshot)
                     if not changed:
                         continue
@@ -263,9 +273,7 @@ class OrderStatusPublisher:
                         raise ValueError("Order publication record filename mismatch.")
                     record = self._read(saved["order_id"])
                     pending = record["pending"]
-                    if pending is not None and (timestamp(pending["created_at"]).astimezone(self.zone).date() == today
-                            or (pending.get("status") == "REJECTED"
-                                and str(pending.get("order_id", "")).startswith("local-rejection:"))):
+                    if pending is not None and timestamp(pending["created_at"]).astimezone(self.zone).date() <= today:
                         self._deliver(record, deliver)
                         sent += 1
                 except Exception as error:
