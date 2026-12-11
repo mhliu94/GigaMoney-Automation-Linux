@@ -54,12 +54,19 @@ def command_plan(command: dict[str, Any]) -> CommandPlan:
             or str(command.get("time_in_force", "")).strip().upper() in {"IOC", "FOK"}
             or command.get("cancel_unfilled") is True
         )
+        timing = {}
+        if "ioc_cancel_after_ms" in command:
+            delay = command["ioc_cancel_after_ms"]
+            if not kill or type(delay) is not int or not 0 <= delay <= 300_000:
+                raise ValueError("IOC cancellation delay must be an integer from 0 to 300000 ms")
+            timing["ioc_cancel_after_ms"] = delay
         return CommandPlan("limit", "immediate-or-cancel limit order" if kill else "limit order", {
             "symbol": OrderAutomation.normalize_symbol(str(command.get("symbol", ""))),
             "price": _positive(command.get("limit_price"), "limit_price"),
             "quantity": _positive(command.get("qty_shares"), "qty_shares"),
             "side": OrderAutomation.normalize_side(str(command.get("side", ""))),
             "kill": kill,
+            **timing,
         })
     if command_type == "CANCEL_ORDER":
         identifier = command.get("order_id")
@@ -540,7 +547,10 @@ class TradingRunner:
                         command_stage = "execute"
                         LOG.info("Executing %s command_id=%s.", plan.name, command_id)
                         with latency.span("command_execution", plan.kind, command):
-                            self._operation(plan.kind, plan.arguments)
+                            arguments = plan.arguments
+                            if self.backend == "api" and plan.kind == "limit" and arguments.get("kill"):
+                                arguments = dict(arguments, background_ioc=True)
+                            self._operation(plan.kind, arguments)
                     command_stage = "commit"
                     consumer.commit(message=message, asynchronous=False)
                     committed = True
@@ -602,6 +612,8 @@ class TradingRunner:
                     if command_token is not None:
                         command_context.reset(command_token)
         finally:
+            if self.api_executor is not None and hasattr(self.api_executor, "drain_iocs"):
+                self.api_executor.drain_iocs()
             self.holdings_timer.close()
             if self.order_monitor is not None:
                 self.order_monitor.close()

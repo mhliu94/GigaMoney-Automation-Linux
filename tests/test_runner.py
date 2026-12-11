@@ -227,6 +227,17 @@ class RunnerLoopTests(unittest.TestCase):
             consumer.close.assert_called_once_with()
             return events, snapshots, operations
 
+    def test_ioc_timers_include_both_transfer_legs(self):
+        for mode, delay in (("G", 0), ("T", 0), ("T", 5000)):
+            with self.subTest(mode=mode, delay=delay):
+                _, _, calls = self.run_command(
+                    {"type": "LIMIT_ORDER_IOC", "trading_mode": mode, "ioc_cancel_after_ms": delay},
+                    backend="api")
+                arguments = [c.args[1] for c in calls.call_args_list if c.args[0] == "limit"]
+                self.assertEqual(len(arguments), 1)
+                self.assertTrue(arguments[0]["background_ioc"])
+                self.assertEqual(arguments[0]["ioc_cancel_after_ms"], delay)
+
     def test_successful_orders_do_not_query_holdings_before_next_poll(self):
         for cmd in ("MARKET_ORDER","LIMIT_ORDER","LIMIT_ORDER_FOK","CANCEL_OPEN_ORDERS"):
             with self.subTest(cmd=cmd):

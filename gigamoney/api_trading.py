@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import hashlib
 import json
@@ -10,6 +10,9 @@ import logging
 import os
 import sqlite3
 from contextlib import closing
+from contextvars import copy_context
+from copy import copy
+from threading import RLock
 from pathlib import Path
 import time
 import uuid
@@ -115,7 +118,10 @@ class OrderJournal:
                 raise OrderUncertain("Submission and observation identify different IOC tickets", submitted=True)
             known_at = min(known_at, evidence[1])
         record["ticket_known_at"] = known_at
-        record["ioc_cancel_due_at"] = known_at + self.ioc_wait_seconds
+        # Missing on pre-upgrade intents. An explicit zero is an immediate IOC.
+        delay = record["intent"].get("ioc_cancel_after_ms")
+        seconds = self.ioc_wait_seconds if delay is None else delay / 1000
+        record["ioc_cancel_due_at"] = known_at + seconds
 
     def observed_ioc(self, command_id):
         path = self.directory.parent / "ioc-observations.sqlite3"
@@ -173,7 +179,7 @@ class OrderJournal:
             if record.get("account") == self.account:
                 yield record
 
-    def submission_headers(self):
+    def submission_headers(self, managed=()):
         """Read the write guard and request-ID fields from one consistent scan.
 
         The caller holds the account operation lock. Other processes replace
@@ -207,13 +213,16 @@ class OrderJournal:
                         cached = (stamp, header)
                     current[entry.name] = cached
                     if cached[1] is not None:
-                        yield cached[1]
+                        pending, reference = cached[1]
+                        yield pending and (entry.name, reference) not in managed, reference
         except (OSError, ValueError, AttributeError) as error:
             raise OrderUncertain("Order journal is unreadable; inspect it before trading.") from error
         self._submission_headers = current
 
 
 class ApiTrading:
+    MAX_PENDING_IOCS = 10
+
     def __init__(self, settings, *, client=None, price_books=None, sleeper=time.sleep):
         from .price_books import KafkaPriceBooks
         self.settings = settings
@@ -224,6 +233,73 @@ class ApiTrading:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.journal = OrderJournal(self.directory / "orders", str(settings.require("gigamoney.accountId")),
                                     float(settings.get("api.fokWaitSeconds", 1)))
+
+        self._ioc_pool = None
+        self._active_iocs = {}
+        self._ioc_guard = RLock()
+
+    def _managed(self):
+        if not getattr(self, "_active_iocs", None):
+            return {}
+        with self._ioc_guard:
+            return {key: record for key, (record, job) in self._active_iocs.items()
+                    if not job.done()}
+
+    def _wait_for_slot(self, background):
+        with self._ioc_guard:
+            pending = [job for _, job in self._active_iocs.values() if not job.done()]
+        if background:
+            if len(pending) >= self.MAX_PENDING_IOCS:
+                wait(pending, return_when=FIRST_COMPLETED)
+        else:
+            wait(pending)
+
+    def drain_iocs(self):
+        if self._ioc_pool is not None:
+            self._ioc_pool.shutdown(wait=True)
+            self._ioc_pool = None
+
+    def _completion_lock(self, key):
+        name = self.journal.path(key).with_suffix(".lock").name
+        return EmulatorLock(self.directory / "ticket-locks" / name,
+                            float(self.settings.get("automation.lockTimeoutSeconds", 300)))
+
+    def _queue_ioc(self, record, row):
+        # The journal already owns the exact ID and deadline. After a crash,
+        # recover_pending resumes the same record without a second placement.
+        key = record["command_id"]
+        worker = copy(self)
+        worker.journal = OrderJournal(self.journal.directory, self.journal.account,
+                                      self.journal.ioc_wait_seconds)
+        worker.journal._ioc_clock = self.journal._ioc_clock
+
+        def settle():
+            try:
+                with worker._completion_lock(key):
+                    saved = worker.journal.read(key)
+                    if not saved or saved.get("order_id") != record["order_id"]:
+                        raise OrderUncertain("IOC handoff lost its verified ticket", submitted=True)
+                    if saved.get("result") or saved["phase"] == "rejected":
+                        return
+                    # Leave the session file lock free until the withdraw call.
+                    worker._wait_ioc_deadline(saved)
+                    worker._finish_order(saved, key, True, row)
+            except Exception:
+                LOG.exception("IOC follow-up needs reconciliation command_id=%s", key)
+
+        with self._ioc_guard:
+            if self._ioc_pool is None:
+                self._ioc_pool = ThreadPoolExecutor(max_workers=self.MAX_PENDING_IOCS, thread_name_prefix="giga-ioc")
+            self._active_iocs = {k: item for k, item in self._active_iocs.items()
+                                 if not item[1].done()}
+            job = self._ioc_pool.submit(copy_context().run, settle)
+            self._active_iocs[key] = record, job
+        return self._pending_receipt(record)
+
+    @staticmethod
+    def _pending_receipt(record):
+        return {"ok": True, "submitted": True, "kill": True, "completion_pending": True,
+                "orderId": record["order_id"]}
 
     def _lock(self):
         return EmulatorLock(self.directory / "operation.lock", float(self.settings.get("automation.lockTimeoutSeconds", 300)))
@@ -503,6 +579,8 @@ class ApiTrading:
                       if arguments.get("price") is not None else None),
             "kill": arguments.get("kill", False),
         }
+        if "ioc_cancel_after_ms" in arguments:
+            intent["ioc_cancel_after_ms"] = arguments["ioc_cancel_after_ms"]
         fingerprint = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()
         with self._lock():
             record = self.journal.read(command_id)
@@ -556,6 +634,13 @@ class ApiTrading:
                 raise ValueError("Unknown order status prevents a reliable sell availability check.")
             if order.get("counter_id") == counter and int(order["action"]) == 2 and order["status"] in ACTIVE:
                 pending += max(Decimal(0), decimal(order["quantity"]) - decimal(order["executed_qty"]))
+        managed = self._managed()
+        reported = {order_id(order) for order in orders if order.get("status") in ACTIVE} if managed else set()
+        for record in managed.values():
+            request = record["request"]
+            if (int(request["action"]) == 2 and request["counter_id"] == counter
+                    and record["order_id"] not in reported):
+                pending += decimal(request["quantity"])
         sellable = max(Decimal(0), min(available, owned - pending))
         if decimal(quantity) > sellable:
             raise ValueError(f"Sell exceeds available long shares after open sells "
@@ -564,7 +649,9 @@ class ApiTrading:
 
     def _guard_submission(self, *, allocate_reference=False):
         highest = 0
-        for pending, reference in self.journal.submission_headers():
+        managed = {(self.journal.path(key).name, record["request"]["client_request_id"])
+                   for key, record in self._managed().items()}
+        for pending, reference in self.journal.submission_headers(managed):
             if pending:
                 raise OrderUncertain("A previous submission is unresolved; reconcile the order journal before placing another order.")
             if allocate_reference and reference is not None:
@@ -653,6 +740,17 @@ class ApiTrading:
         if "price" in body:
             pricing["submittedPrice"] = body["price"]
         workflow_step("prepare_ticket", **pricing)
+        reservations = [r["request"] for r in self._managed().values()
+                        if int(r["request"]["action"]) == 1]
+        if side == "Buy" and reservations:
+            context = self.client.account_context()
+            cash = self._read("cash", {"account_channel": context["account_channel"]})
+            if str(cash.get("account_channel", "")) != context["account_channel"] or not cash.get("account_no"):
+                raise ValueError("Cannot verify the account for overlapping IOC buys")
+            usd = [decimal(row["balance"]) for row in cash["cash_balance"] if row["currency"] == "USD"]
+            held = sum(decimal(r["price"]) * decimal(r["quantity"]) for r in reservations)
+            if len(usd) != 1 or held + decimal(body["price"]) * decimal(quantity) > usd[0]:
+                raise ValueError("Overlapping IOC buys exceed available USD")
         LOG.info("api_order_pricing command_id=%s %s", command_context.get(), json.dumps(pricing, separators=(",", ":")))
         return body, pricing
 
@@ -716,12 +814,16 @@ class ApiTrading:
                 return row
         raise OrderUncertain("Cancellation is still unconfirmed; no additional cancel was sent.", submitted=bool(record.get("request")))
 
-    def _order(self, symbol, quantity, side, price=None, *, kill=False, dry_run=False, no_submit=False):
+    def _order(self, symbol, quantity, side, price=None, *, kill=False, ioc_cancel_after_ms=None, background_ioc=False, dry_run=False, no_submit=False):
         symbol = OrderAutomation.normalize_symbol(symbol)
         side = OrderAutomation.normalize_side(side)
         quantity = OrderAutomation.positive_number(quantity, "quantity")
         price = OrderAutomation.positive_number(price, "price") if price is not None else None
         intent = {"symbol": symbol, "side": side, "quantity": quantity, "price": price, "kill": kill}
+        if ioc_cancel_after_ms is not None:
+            if not kill or type(ioc_cancel_after_ms) is not int or not 0 <= ioc_cancel_after_ms <= 300_000:
+                raise ValueError("IOC cancellation delay must be an integer from 0 to 300000 ms")
+            intent["ioc_cancel_after_ms"] = ioc_cancel_after_ms
         fingerprint = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()
         key = command_context.get() or "cli:" + uuid.uuid4().hex
         with self._lock():
@@ -739,6 +841,20 @@ class ApiTrading:
                     raise ValueError("Command ID was already used for a different order.")
                 if record.get("result"):
                     return {**record["result"], "deduplicated": True}
+                if key in self._managed():
+                    return self._pending_receipt(record)
+                if record.get("order_id") and kill and record["phase"] != "rejected":
+                    # A different process may be completing this same ticket.
+                    with self._completion_lock(key):
+                        latest = self.journal.read(key)
+                        if not latest or latest.get("order_id") != record["order_id"]:
+                            raise OrderUncertain("Missing original IOC record", submitted=True)
+                        if latest.get("result"):
+                            return {**latest["result"], "deduplicated": True}
+                        if latest["phase"] == "rejected":
+                            raise OrderFailed(latest.get("broker_status", "RejectedStatus"))
+                        row = self._reconcile(latest, key)
+                        return self._finish_order(latest, key, kill, row)
                 if record["phase"] == "rejected":
                     raise ValueError("This command was previously rejected; use a new command ID for a new intent.")
             if not record or record["phase"] == "prepared":
@@ -781,25 +897,30 @@ class ApiTrading:
             workflow_step("confirm_result")
             try:
                 row = self._reconcile(record, key)
-                if kill and row["status"] not in TERMINAL:
-                    workflow_step("fok_cancel")
-                    row = self._cancel_one(record["order_id"], record, key, verified_row=row)
-                self._remember_order(record, row)
-                if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
-                    record.update(phase="rejected", broker_status=row["status"])
-                    self.journal.save(key, record)
-                    raise OrderFailed(row["status"])
-                result = {"ok": True, "submitted": True, "kill": kill, "result": "api_order",
-                          "status": row["status"], "filledPrice": row.get("executed_price", ""),
-                          "filledQty": row.get("executed_qty", "0"), "orderId": record["order_id"]}
-                if record.get("pricing"):
-                    result["pricing"] = record["pricing"]
-                record.update(phase="finished", result=result)
-                self.journal.save(key, record)
-                return result
+                if background_ioc and kill and row["status"] not in TERMINAL:
+                    return self._queue_ioc(record, row)
+                return self._finish_order(record, key, kill, row)
             except (SessionError, ApiError, ValueError, OSError, KeyError) as error:
                 raise OrderUncertain("Order was acknowledged but confirmation failed; inspect its recorded order ID.",
                                      submitted=bool(record.get("order_id"))) from error
+
+    def _finish_order(self, record, key, kill, row):
+        if kill and row["status"] not in TERMINAL:
+            workflow_step("fok_cancel")
+            row = self._cancel_one(record["order_id"], record, key, verified_row=row)
+        self._remember_order(record, row)
+        if row["status"] in {"RejectedStatus", "ExpiredStatus"}:
+            record.update(phase="rejected", broker_status=row["status"])
+            self.journal.save(key, record)
+            raise OrderFailed(row["status"])
+        result = {"ok": True, "submitted": True, "kill": kill, "result": "api_order",
+                  "status": row["status"], "filledPrice": row.get("executed_price", ""),
+                  "filledQty": row.get("executed_qty", "0"), "orderId": record["order_id"]}
+        if record.get("pricing"):
+            result["pricing"] = record["pricing"]
+        record.update(phase="finished", result=result)
+        self.journal.save(key, record)
+        return result
 
     def recover_pending(self):
         """Reconcile interrupted commands before the runner accepts new work.
@@ -808,7 +929,8 @@ class ApiTrading:
         still need its one cancellation request after an interrupted process.
         """
         with self._lock():
-            records = list(self.journal.records())
+            managed = self._managed()
+            records = [r for r in self.journal.records() if r.get("command_id") not in managed]
         recovered = 0
         for record in records:
             if not record.get("sent_at") or record.get("phase") in {"finished", "rejected"}:
@@ -817,7 +939,8 @@ class ApiTrading:
             token = command_context.set(record["command_id"])
             try:
                 try:
-                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"], kill=intent["kill"])
+                    self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"],
+                                kill=intent["kill"], ioc_cancel_after_ms=intent.get("ioc_cancel_after_ms"))
                 except OrderFailed as error:
                     # The exact ticket was reconciled and its terminal failure
                     # saved. It cannot fill later or block startup indefinitely.
@@ -830,16 +953,22 @@ class ApiTrading:
 
     @logged_workflow
     def market_order(self, symbol, quantity, side, *, dry_run=False, no_submit=False):
+        self._wait_for_slot(False)
         return self._order(symbol, quantity, side, dry_run=dry_run, no_submit=no_submit)
 
     @logged_workflow
-    def limit_order(self, symbol, price, quantity, side, *, kill=False, dry_run=False, no_submit=False):
-        return self._order(symbol, quantity, side, price, kill=kill, dry_run=dry_run, no_submit=no_submit)
+    def limit_order(self, symbol, price, quantity, side, *, kill=False, ioc_cancel_after_ms=None, dry_run=False,
+                    no_submit=False, background_ioc=False):
+        self._wait_for_slot(background_ioc and kill)
+        return self._order(symbol, quantity, side, price, kill=kill, ioc_cancel_after_ms=ioc_cancel_after_ms,
+                           dry_run=dry_run,
+                           no_submit=no_submit, background_ioc=background_ioc)
 
     @logged_workflow
     def cancel_order(self, identifier, *, dry_run=False):
         if not isinstance(identifier, str) or not identifier or identifier != identifier.strip():
             raise ValueError("An exact broker order ID is required.")
+        self._wait_for_slot(False)
         with self._lock():
             row = self._detail(identifier)
             if dry_run:
@@ -857,6 +986,7 @@ class ApiTrading:
 
     @logged_workflow
     def cancel_all(self, *, dry_run=False):
+        self._wait_for_slot(False)
         with self._lock():
             workflow_attempt(1)
             if not dry_run:
