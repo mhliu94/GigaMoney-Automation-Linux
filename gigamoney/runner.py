@@ -540,7 +540,11 @@ class TradingRunner:
                         command_stage = "execute"
                         LOG.info("Executing %s command_id=%s.", plan.name, command_id)
                         with latency.span("command_execution", plan.kind, command):
-                            self._operation(plan.kind, plan.arguments)
+                            arguments = plan.arguments
+                            if (self.backend == "api" and plan.kind == "limit" and arguments.get("kill")
+                                    and str(command.get("trading_mode", "")).strip().upper() != "T"):
+                                arguments = dict(arguments, background_ioc=True)
+                            self._operation(plan.kind, arguments)
                     command_stage = "commit"
                     consumer.commit(message=message, asynchronous=False)
                     committed = True
@@ -602,6 +606,8 @@ class TradingRunner:
                     if command_token is not None:
                         command_context.reset(command_token)
         finally:
+            if self.api_executor is not None and hasattr(self.api_executor, "drain_iocs"):
+                self.api_executor.drain_iocs()
             self.holdings_timer.close()
             if self.order_monitor is not None:
                 self.order_monitor.close()
