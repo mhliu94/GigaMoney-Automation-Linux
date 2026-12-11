@@ -221,6 +221,8 @@ class OrderJournal:
 
 
 class ApiTrading:
+    MAX_PENDING_IOCS = 10
+
     def __init__(self, settings, *, client=None, price_books=None, sleeper=time.sleep):
         from .price_books import KafkaPriceBooks
         self.settings = settings
@@ -247,7 +249,7 @@ class ApiTrading:
         with self._ioc_guard:
             pending = [job for _, job in self._active_iocs.values() if not job.done()]
         if background:
-            if len(pending) >= 2:
+            if len(pending) >= self.MAX_PENDING_IOCS:
                 wait(pending, return_when=FIRST_COMPLETED)
         else:
             wait(pending)
@@ -287,7 +289,7 @@ class ApiTrading:
 
         with self._ioc_guard:
             if self._ioc_pool is None:
-                self._ioc_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="giga-ioc")
+                self._ioc_pool = ThreadPoolExecutor(max_workers=self.MAX_PENDING_IOCS, thread_name_prefix="giga-ioc")
             self._active_iocs = {k: item for k, item in self._active_iocs.items()
                                  if not item[1].done()}
             job = self._ioc_pool.submit(copy_context().run, settle)

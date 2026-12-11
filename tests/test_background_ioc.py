@@ -57,3 +57,52 @@ def test_new_instance_recovers_deferred_cancel_without_resubmitting(monkeypatch)
         assert h.broker.writes("withdraw")[0][2]["order_id_str"] == receipt["orderId"]
     finally:
         h.doCleanups()
+
+
+def test_ten_active_timers_and_eleventh_waits_for_one(monkeypatch):
+    from concurrent.futures import FIRST_COMPLETED, wait
+    from threading import Barrier
+    from gigamoney import api_trading
+
+    h = fixtures.TradingTests()
+    h.setUp()
+    api = h.api
+    started = Barrier(11, timeout=5)
+    release, release_first = Event(), Event()
+
+    def hold_first_check(self, record):
+        if record.get("first_check_done"):
+            return
+        record["first_check_done"] = True
+        if record["command_id"] == "10":
+            return
+        started.wait()
+        gate = release_first if record["command_id"] == "0" else release
+        assert gate.wait(5)
+
+    def capacity_wait(jobs, *, return_when):
+        assert len(jobs) == 10 and return_when == FIRST_COMPLETED
+        assert len(h.broker.writes("submit")) == 10
+        release_first.set()
+        return wait(jobs, timeout=3, return_when=return_when)
+
+    monkeypatch.setattr(type(api), "_wait_ioc_deadline", hold_first_check)
+    monkeypatch.setattr(api_trading, "wait", capacity_wait)
+    try:
+        for index in range(11):
+            if index == 10:
+                started.wait()
+                assert len(api._managed()) == 10
+            token = command_context.set(str(index))
+            try:
+                api.limit_order("BIYA", "2.28", "2", "Buy", kill=True, background_ioc=True)
+            finally:
+                command_context.reset(token)
+        assert release_first.is_set()
+        assert len(h.broker.writes("submit")) == 11
+    finally:
+        release.set()
+        release_first.set()
+        api.drain_iocs()
+        h.doCleanups()
+    assert len({call[2]["order_id_str"] for call in h.broker.writes("withdraw")}) == 11

@@ -548,8 +548,7 @@ class TradingRunner:
                         LOG.info("Executing %s command_id=%s.", plan.name, command_id)
                         with latency.span("command_execution", plan.kind, command):
                             arguments = plan.arguments
-                            if (self.backend == "api" and plan.kind == "limit" and arguments.get("kill")
-                                    and str(command.get("trading_mode", "")).strip().upper() != "T"):
+                            if self.backend == "api" and plan.kind == "limit" and arguments.get("kill"):
                                 arguments = dict(arguments, background_ioc=True)
                             self._operation(plan.kind, arguments)
                     command_stage = "commit"
