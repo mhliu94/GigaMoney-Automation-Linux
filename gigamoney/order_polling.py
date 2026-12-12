@@ -67,6 +67,32 @@ class OrderPollingState:
             elif identifier not in self.data["snapshots"] or snapshot["status"] in TERMINAL_STATUSES:
                 self.observe({key: value for key, value in snapshot.items() if key != "sequence"})
 
+    def command_bindings(self, records):
+        """Join an exact receipt to a terminal observed before its submit reply."""
+        bindings = {}
+        receipts = {}
+        for record in records:
+            ticket = record.get("order_id")
+            if not ticket or not record.get("intent"):
+                continue
+            command = record["command_id"]
+            if bindings.setdefault(ticket, command) != command:
+                bindings[ticket] = None  # Competing commands never win by iteration order.
+            if (record.get("order_snapshot") and record.get("sent_at")
+                    and self.terminal(ticket) and not self.data["snapshots"][ticket].get("command_id")):
+                receipts[ticket] = record["order_snapshot"]
+        fields = ("account_id", "order_id", "created_at", "symbol", "side", "quantity", "order_type", "limit_price")
+        for ticket, receipt in receipts.items():
+            final = self.data["snapshots"][ticket]
+            command = bindings[ticket]
+            if (command and receipt.get("command_id") == command
+                    and all(final.get(k) == receipt.get(k) for k in fields)
+                    and (not final.get("client_order_id") or not receipt.get("client_order_id")
+                         or final["client_order_id"] == receipt["client_order_id"])
+                    and final["filled_quantity"] >= receipt["filled_quantity"]):
+                self.observe(dict(final, command_id=command))
+        return {ticket: command for ticket, command in bindings.items() if command}
+
     def day(self, value):
         return timestamp(value).astimezone(self.zone).date()
 
@@ -95,6 +121,12 @@ class OrderPollingState:
         previous = self.data["snapshots"].get(identifier)
         if previous and previous["created_at"] != snapshot["created_at"]:
             raise ValueError("Order creation time changed during polling.")
+        if previous and (snapshot["filled_quantity"] < previous["filled_quantity"]
+                         or (self.terminal(identifier) and snapshot["status"] not in TERMINAL_STATUSES)):
+            return
+        if (previous and previous.get("command_id") and snapshot.get("command_id")
+                and previous["command_id"] != snapshot["command_id"]):
+            raise ValueError("Broker ticket changed command identity.")
         if previous and previous.get("command_id") and not snapshot.get("command_id"):
             snapshot = dict(snapshot, command_id=previous["command_id"])
         if previous is None or state_fields(previous) != state_fields(snapshot):

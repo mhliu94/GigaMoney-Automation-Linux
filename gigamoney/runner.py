@@ -192,6 +192,26 @@ class TradingRunner:
         self.holdings_timer = None
         self._first_checkpoint = True
         self._needs_recovery = False
+        self._recovery_after = 0.0
+        self._retry_interval = 0.5
+
+    def _recover_if_due(self):
+        """Bound failed account scans independently of other accounts' Kafka traffic."""
+        if not self._needs_recovery or time.monotonic() < self._recovery_after:
+            return
+        from .api import AuthenticationRequired
+        try:
+            self._operation("recover", {})
+        except AuthenticationRequired:
+            raise
+        except Exception as error:
+            self._recovery_after = time.monotonic() + self._retry_interval
+            self._retry_interval = min(15.0, 2 * self._retry_interval)
+            LOG.warning("Order recovery deferred error_type=%s", type(error).__name__)
+        else:
+            self._needs_recovery = False
+            self._recovery_after = 0.0
+            self._retry_interval = 0.5
 
     def _make_order_monitor(self, producer):
         from .delta_order_monitor import DeltaOrderMonitor
@@ -420,6 +440,21 @@ class TradingRunner:
         self.running = False
         LOG.error("Runner stopped intake: authentication_required. %s", error)
 
+    def _status_replay(self, producer, account_id):
+        from .order_status import OrderStatusPublisher
+        from .status_replay import StatusReplay
+
+        def lookup(command_id, ticket):
+            journal = getattr(self.api_executor, "journal", None)
+            return OrderStatusPublisher(self.settings).replay_snapshot(journal, command_id, ticket)
+
+        def send(snapshot):
+            topic = str(self.settings.get("kafka.orderStatusTopic", "order-status")).strip()
+            key = json.dumps([account_id, snapshot["order_id"]], separators=(",", ":"))
+            self._publish_snapshot(producer, topic, snapshot, key=key, description="status replay", timeout=3)
+
+        return StatusReplay(account_id, lookup, send)
+
     def _run_kafka(self) -> None:
         from .api import AuthenticationRequired
         from .api_trading import OrderUncertain
@@ -455,6 +490,7 @@ class TradingRunner:
             "enable.idempotence": True,
             "linger.ms": int(self.settings.get("kafka.producerLingerMilliseconds", 5)),
         })
+        replay = self._status_replay(producer, account_id)
         if self.stop_path.exists():
             self.stop_path.unlink()
         self._write_pid()
@@ -481,15 +517,12 @@ class TradingRunner:
                 if self.backend == "api" and ioc_wake.exists():
                     ioc_wake.unlink(missing_ok=True)
                     self._needs_recovery = True
-                if self._needs_recovery:
-                    try:
-                        self._operation("recover", {})
-                        self._needs_recovery = False
-                    except AuthenticationRequired as error:
-                        self._authentication_required(error)
-                        break
-                    except Exception as error:
-                        LOG.warning("Order recovery deferred error_type=%s", type(error).__name__)
+                    self._recovery_after = 0.0  # A newly verified ticket has its own IOC deadline.
+                try:
+                    self._recover_if_due()
+                except AuthenticationRequired as error:
+                    self._authentication_required(error)
+                    break
                 message = consumer.poll(poll_seconds)
                 if message is None:
                     continue
@@ -508,6 +541,10 @@ class TradingRunner:
                 plan = None
                 try:
                     command = json.loads(message.value().decode("utf-8"))
+                    if replay.accept(command):
+                        log_command = False
+                        consumer.commit(message=message, asynchronous=False)
+                        continue
                     command_id = str(command.get("command_id") or "<missing>")
                     if self.backend == "api" and command_id == "<missing>":
                         command_id = f"kafka:{command_topic}:{message.partition()}:{message.offset()}"
@@ -617,6 +654,7 @@ class TradingRunner:
             self.holdings_timer.close()
             if self.order_monitor is not None:
                 self.order_monitor.close()
+            replay.close()
             consumer.close()
             producer.flush(5)
             try:

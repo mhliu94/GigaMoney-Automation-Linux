@@ -163,6 +163,26 @@ class OrderStatusPublisher:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.zone = ZoneInfo(settings.get("api.orderTimezone", "America/New_York"))
 
+    def replay_snapshot(self, journal, command_id, ticket):
+        """Two keyed file reads, even for a previous day's receipt.
+
+        A request cannot create a binding. The publication must already
+        carry this command ID. Normal outbox retries own any pending item.
+        """
+        record = journal.read(command_id) if journal is not None else None
+        bound = (record or {}).get("order_id")
+        if bound and (not record.get("intent") or (ticket and ticket != bound)):
+            return None
+        refusal = "local-rejection:" + hashlib.sha256((self.account + "\0" + command_id).encode()).hexdigest()
+        identifier = bound or ticket or refusal
+        state = self._read(identifier)
+        if state["pending"] is not None:
+            return None
+        snapshot = state["published"]
+        if snapshot and snapshot.get("command_id") == command_id:
+            return snapshot
+        return None
+
     def path(self, identifier):
         digest = hashlib.sha256((self.account + "\0" + identifier).encode()).hexdigest()
         return self.directory / (digest + ".json")
@@ -237,6 +257,9 @@ class OrderStatusPublisher:
                         sent += 1
                     previous = record["published"]
                     if previous:
+                        if (previous.get("command_id") and snapshot.get("command_id")
+                                and previous["command_id"] != snapshot["command_id"]):
+                            raise ValueError("Broker ticket changed command identity.")
                         if previous["created_at"] != snapshot["created_at"]:
                             raise ValueError("Order creation time changed for an existing order ID.")
                         if (previous["status"] in TERMINAL_STATUSES and snapshot["status"] not in TERMINAL_STATUSES

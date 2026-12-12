@@ -334,12 +334,12 @@ class ApiTrading:
                 self.sleeper(float(self.settings.get("api.readRetryDelaySeconds", 0.25)))
         raise AssertionError("unreachable")
 
-    def _orders(self) -> list[dict]:
+    def _orders(self, *, include_terminal=False) -> list[dict]:
         context = self.client.account_context()
         output, seen = [], set()
         maximum = int(self.settings.get("api.maxOrderPages", 100))
         for page in range(1, maximum + 1):
-            data = self._read("orders", {"account_channel": context["account_channel"], "status": 1,
+            data = self._read("orders", {"account_channel": context["account_channel"], "status": 0 if include_terminal else 1,
                                          "page": page, "limit": 100})
             rows = data.get("orders")
             if not isinstance(rows, list) or type(data.get("has_more")) is not bool:
@@ -429,12 +429,13 @@ class ApiTrading:
 
         records = list(self.journal.records())
         tracking = OrderPollingState(self.settings, records)
-        commands = {record["order_id"]: record["command_id"] for record in records
-                    if record.get("order_id") and record.get("intent")}
+        commands = tracking.command_bindings(records)
         for record in records:
             snapshot = record.get("order_snapshot")
             if snapshot:
                 identifier = snapshot["order_id"]
+                if record.get("intent") and identifier not in commands and record.get("order_id"):
+                    continue  # A conflicting receipt must not attribute the ticket.
                 if tracking.terminal(identifier) or not tracking.accepts(
                         identifier, snapshot["created_at"], recorded_at=record.get("updated_at")):
                     continue
@@ -756,24 +757,34 @@ class ApiTrading:
 
     def _reconcile(self, record, key):
         workflow_step("reconcile_submission")
-        if not record.get("order_id") and record.get("intent", {}).get("kill"):
+        identifier = record.get("order_id")
+        if not identifier and record.get("intent", {}).get("kill"):
             observed = self.journal.observed_ioc(key)
             if observed:
-                record.update(order_id=observed[0], phase="accepted")
-                self.journal.save(key, record)
-        if not record.get("order_id"):
-            matches = [row for row in self._orders()
-                       if row.get("client_request_id") == record["request"]["client_request_id"]]
-            if len(matches) == 1:
-                record["order_id"] = order_id(matches[0])
-                record["phase"] = "accepted"
-                self.journal.save(key, record)
-            else:
-                raise OrderUncertain("Submission outcome is unknown; it was not resubmitted. Inspect the order journal and broker orders.")
-        row = self._detail(record["order_id"])
+                identifier = observed[0]
         expected = record["request"]
+        reference = expected.get("client_request_id")
+        if not identifier:
+            # Immediate fills can be absent from the open-only poll before
+            # a lost submit reply is detected. Expand only this recovery read.
+            matches = [row for row in self._orders(include_terminal=True)
+                       if reference and row.get("client_request_id") == reference]
+            if len(matches) != 1 or not self._matches_request(matches[0], expected):
+                raise OrderUncertain("Submission outcome is unknown; it was not resubmitted. Inspect the order journal and broker orders.",
+                                     submitted=True)
+            identifier = order_id(matches[0])
+        row = self._detail(identifier)
         if not self._matches_request(row, expected):
             raise OrderUncertain("Acknowledged order does not match the intended ticket.", submitted=True)
+        if not record.get("order_id"):
+            if (not reference or row.get("client_request_id") not in (None, "", reference)
+                    or any(other.get("intent") and other["command_id"] != key and (
+                        other.get("order_id") == identifier or
+                        (other.get("request") or {}).get("client_request_id") == reference)
+                        for other in self.journal.records())):
+                raise OrderUncertain("Broker ticket or client request has conflicting ownership.", submitted=True)
+            record.update(order_id=identifier, phase="accepted")
+            self.journal.save(key, record)
         return row
 
     def _wait_ioc_deadline(self, record):
@@ -814,7 +825,8 @@ class ApiTrading:
                 return row
         raise OrderUncertain("Cancellation is still unconfirmed; no additional cancel was sent.", submitted=bool(record.get("request")))
 
-    def _order(self, symbol, quantity, side, price=None, *, kill=False, ioc_cancel_after_ms=None, background_ioc=False, dry_run=False, no_submit=False):
+    def _order(self, symbol, quantity, side, price=None, *, kill=False, ioc_cancel_after_ms=None, background_ioc=False,
+               dry_run=False, no_submit=False, recovery=False):
         symbol = OrderAutomation.normalize_symbol(symbol)
         side = OrderAutomation.normalize_side(side)
         quantity = OrderAutomation.positive_number(quantity, "quantity")
@@ -836,6 +848,8 @@ class ApiTrading:
                         "ticket": {k: v for k, v in body.items() if k != "card_ids"}, "pricing": pricing}
             self._order_action_delay()
             record = self.journal.read(key)
+            if recovery and (not record or not record.get("sent_at") or record.get("phase") == "prepared"):
+                raise OrderUncertain("Recovery lost the dispatched journal record. No request was sent.", submitted=True)
             if record:
                 if record.get("fingerprint") != fingerprint:
                     raise ValueError("Command ID was already used for a different order.")
@@ -932,6 +946,7 @@ class ApiTrading:
             managed = self._managed()
             records = [r for r in self.journal.records() if r.get("command_id") not in managed]
         recovered = 0
+        deferred = None
         for record in records:
             if not record.get("sent_at") or record.get("phase") in {"finished", "rejected"}:
                 continue
@@ -940,14 +955,21 @@ class ApiTrading:
             try:
                 try:
                     self._order(intent["symbol"], intent["quantity"], intent["side"], intent["price"],
-                                kill=intent["kill"], ioc_cancel_after_ms=intent.get("ioc_cancel_after_ms"))
+                                kill=intent["kill"], ioc_cancel_after_ms=intent.get("ioc_cancel_after_ms"), recovery=True)
                 except OrderFailed as error:
                     # The exact ticket was reconciled and its terminal failure
                     # saved. It cannot fill later or block startup indefinitely.
                     LOG.warning("api_recovery_terminal_failure command_id=%s status=%s", record["command_id"], error.status)
                 recovered += 1
+            except OrderUncertain as error:
+                # A single ambiguous acceptance must not strand unrelated
+                # tickets behind it. Keep the account hold after this pass.
+                if deferred is None:
+                    deferred = error
             finally:
                 command_context.reset(token)
+        if deferred is not None:
+            raise deferred
         LOG.info("api_recovery_finished recovered_commands=%d", recovered)
         return {"ok": True, "recovered": recovered}
 

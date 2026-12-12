@@ -322,3 +322,19 @@ their difference in milliseconds. `command_execution`, `broker_request` and
 `elapsed_ms`. A short hash of the command ID links related events. Broker
 timestamps retain their original precision. Pickup comparisons across hosts
 include any difference between their clocks.
+
+## Nextgen status recovery
+
+The Kafka listener handles `REPLAY_ORDER_STATUS` separately from trading commands.
+Supply `account_id`, the original `target_command_id`, an offset-aware `ts` and optionally
+the exact `target_order_id`. The worker returns only an already acknowledged, uniquely
+correlated `order-status` snapshot with its original key, sequence and timestamps.
+It accepts requests up to 60 seconds old with five seconds of clock tolerance into the future.
+Only one lookup runs at once, with at most one start per second. A miss stays unresolved.
+No placement, cancellation or broker API call is made by the replay handler.
+
+When submission loses its reply, the recovery read includes closed tickets. It checks a
+unique native request ID, account, order terms and independent ticket detail before saving
+a new association. An ambiguous match never authorizes another placement. The normal poll
+remains open-only. Failed account scans back off from 0.5 to 15 seconds. Newly verified IOC
+tickets can wake recovery immediately.

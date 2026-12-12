@@ -482,6 +482,27 @@ class TradingTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(len(self.broker.writes()), 1)
 
+    def test_lost_submit_reply_finds_an_already_closed_ticket_without_another_write(self):
+        self.broker.echo_request_id = True
+        self.broker.submit_error = TransportError("lost reply")
+        self.broker.initial_status = "CanceledStatus"
+        result = self.api.limit_order("BIYA", "2.28", "2", "Buy", kill=True)
+        self.assertEqual(result["status"], "CanceledStatus")
+        self.assertEqual(len(self.broker.writes()), 1)
+        record = self.api.journal.read("test-command")
+        self.assertEqual(record["order_snapshot"]["command_id"], "test-command")
+        self.assertEqual(record["order_snapshot"]["status"], "CANCELED")
+
+    def test_wrong_independent_detail_cannot_permanently_bind_a_candidate(self):
+        self.broker.echo_request_id = True
+        self.broker.submit_error = TransportError("lost reply")
+        with patch.object(self.api, "_detail", return_value=broker_order(quantity="101")):
+            with self.assertRaises(OrderUncertain):
+                self.api.limit_order("BIYA","2.28","2","Buy")
+        self.assertNotIn("order_id", self.api.journal.read("test-command"))
+        self.assertEqual(self.api.recover_pending()["recovered"], 1)
+        self.assertEqual(len(self.broker.writes()), 1)
+
     def test_lost_submit_without_correlation_blocks_replay_and_new_orders(self):
         self.broker.submit_error = TransportError("lost reply")
         for _ in range(2):
